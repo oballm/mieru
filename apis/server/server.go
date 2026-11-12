@@ -30,6 +30,7 @@ import (
 	"github.com/enfein/mieru/v3/pkg/common"
 	"github.com/enfein/mieru/v3/pkg/log"
 	"github.com/enfein/mieru/v3/pkg/protocol"
+	"google.golang.org/protobuf/proto"
 )
 
 // This package should not depends on github.com/enfein/mieru/v3/pkg/appctl,
@@ -126,6 +127,31 @@ func (ms *mieruServer) Stop() error {
 	ms.running.Store(false)
 	if ms.mux != nil {
 		ms.mux.Close()
+	}
+	return nil
+}
+
+func (ms *mieruServer) UpdateUsers(users []*appctlpb.User) error {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if ms.config == nil {
+		return ErrNoServerConfig
+	}
+	config := proto.Clone(ms.config.Config).(*appctlpb.ServerConfig)
+	config.Users = make([]*appctlpb.User, 0, len(users))
+	for _, user := range users {
+		config.Users = append(config.Users, proto.Clone(user).(*appctlpb.User))
+	}
+	if err := validateServerConfig(config); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidServerConfig, err)
+	}
+	ms.config = &ServerConfig{
+		Config:                config,
+		StreamListenerFactory: ms.config.StreamListenerFactory,
+		PacketListenerFactory: ms.config.PacketListenerFactory,
+	}
+	if ms.running.Load() && ms.mux != nil {
+		ms.mux.UpdateServerUsers(appctlcommon.UserListToMap(config.GetUsers()))
 	}
 	return nil
 }

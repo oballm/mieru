@@ -36,6 +36,7 @@ import (
 	"github.com/enfein/mieru/v3/pkg/protocol/serveruser"
 	"github.com/enfein/mieru/v3/pkg/sockopts"
 	"github.com/enfein/mieru/v3/pkg/stderror"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -75,7 +76,8 @@ type Mux struct {
 
 	// ---- server only fields ----
 	serverUsers          serveruser.Registry
-	serverTCPIdleTimeout time.Duration // protected by mu
+	serverUserMap        map[string]*appctlpb.User // last users set, protected by mu
+	serverTCPIdleTimeout time.Duration             // protected by mu
 }
 
 var _ net.Listener = &Mux{}
@@ -281,8 +283,68 @@ func (m *Mux) SetServerUsers(users map[string]*appctlpb.User) *Mux {
 	if m.isClient {
 		panic("Can't set server users in client mux")
 	}
+	m.mu.Lock()
+	m.serverUserMap = users
+	m.mu.Unlock()
 	m.serverUsers.SetUsers(users)
 	return m
+}
+
+// UpdateServerUsers atomically replaces the server users of a running mux
+// and cuts off users that were removed or whose credentials changed.
+//
+// Replacing the users alone is not enough. A stream underlay authenticates
+// its user once, on the first segment, and later sessions on it are not
+// checked again. A packet underlay decrypts a new session from a known
+// address with the cipher of an existing session from that address before
+// it looks at the users. Either way a removed user could keep opening new
+// sessions, so their stream underlays and their packet sessions are closed.
+func (m *Mux) UpdateServerUsers(users map[string]*appctlpb.User) {
+	if m.isClient {
+		panic("Can't update server users in client mux")
+	}
+	m.mu.Lock()
+	old := m.serverUserMap
+	m.serverUserMap = users
+	m.serverUsers.SetUsers(users)
+	removed := func(name string) bool {
+		current, ok := users[name]
+		return !ok || !proto.Equal(old[name], current)
+	}
+	var staleUnderlays []Underlay
+	type packetSession struct {
+		underlay *PacketUnderlay
+		session  *Session
+	}
+	var staleSessions []packetSession
+	for _, underlay := range m.underlays {
+		switch u := underlay.(type) {
+		case *StreamUnderlay:
+			// An empty name means not authenticated yet: discovery runs
+			// against the new users.
+			if name := u.ServerUserName(); name != "" && removed(name) {
+				staleUnderlays = append(staleUnderlays, u)
+			}
+		case *PacketUnderlay:
+			u.sessionMap.Range(func(_, value any) bool {
+				session := value.(*Session)
+				if block := session.block.Load(); block != nil && removed((*block).BlockContext().UserName) {
+					staleSessions = append(staleSessions, packetSession{u, session})
+				}
+				return true
+			})
+		}
+	}
+	m.mu.Unlock()
+	for _, underlay := range staleUnderlays {
+		underlay.Close()
+	}
+	for _, s := range staleSessions {
+		s.underlay.RemoveSession(s.session)
+	}
+	if len(staleUnderlays)+len(staleSessions) > 0 {
+		log.Infof("Mux closed %d stream underlays and %d packet sessions of removed or changed users", len(staleUnderlays), len(staleSessions))
+	}
 }
 
 // SetServerUserHintIsMandatory atomically sets whether the user hint is

@@ -36,6 +36,7 @@ type Server interface {
 	ServerConfigurationService
 	ServerLifecycleService
 	ServerNetworkService
+	ServerUserService
 }
 
 // ServerConfigurationService contains methods to manage proxy server configuration.
@@ -66,6 +67,18 @@ type ServerLifecycleService interface {
 	// IsRunning returns true if the server has been started
 	// and has not been stopped.
 	IsRunning() bool
+}
+
+// ServerUserService contains methods to manage the users of a proxy server.
+type ServerUserService interface {
+	// UpdateUsers replaces the users in the stored server config.
+	// If the server is running, the new users take effect at once without a
+	// restart: new connections are authenticated against them, and TCP
+	// connections owned by a removed user, or by a user whose password
+	// changed, are closed. Connections of other users are not affected.
+	// It returns ErrNoServerConfig if server config is never stored, and a
+	// wrapped ErrInvalidServerConfig error if the users are invalid.
+	UpdateUsers([]*appctlpb.User) error
 }
 
 type ServerNetworkService interface {

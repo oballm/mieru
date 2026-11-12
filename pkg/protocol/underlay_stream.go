@@ -23,6 +23,7 @@ import (
 	"math"
 	mrand "math/rand"
 	"net"
+	"sync/atomic"
 	"time"
 
 	apicommon "github.com/enfein/mieru/v3/apis/common"
@@ -62,6 +63,7 @@ type StreamUnderlay struct {
 	serverUserSource serveruser.Source
 	serverUserPolicy serveruser.Policy
 	clientAddrString string
+	serverUserName   atomic.Pointer[string] // user authenticated by the first segment
 }
 
 var _ Underlay = &StreamUnderlay{}
@@ -879,7 +881,18 @@ func (t *StreamUnderlay) serverInitRecvBlockCipherAndDecryptMetadata(encryptedMe
 		t.recv = nil
 		return nil, serveruser.Authentication{}, fmt.Errorf("stateful Decrypt() failed: %w", err)
 	}
+	userName := block.BlockContext().UserName
+	t.serverUserName.Store(&userName)
 	return decryptedMeta, authentication, nil
+}
+
+// ServerUserName returns the user that authenticated this server underlay,
+// or an empty string before the first segment is authenticated.
+func (t *StreamUnderlay) ServerUserName() string {
+	if p := t.serverUserName.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 func (t *StreamUnderlay) maybeInitSendBlockCipher() error {
