@@ -63,6 +63,14 @@ const (
 	// to the writer.
 	backPressureDelay = 100 * time.Microsecond
 
+	// closeDrainTimeout bounds how long Close waits for the peer to
+	// acknowledge sent data over a packet transport.
+	closeDrainTimeout = 10 * time.Second
+
+	// closeDrainIdleTimeout stops that wait early when the peer has sent
+	// nothing for this long.
+	closeDrainIdleTimeout = 3 * time.Second
+
 	// packetAckDelay is the maximum time the packet transport waits before it
 	// acknowledges received data. Segments received within this window
 	// share a single ACK, which bounds the ACK rate.
@@ -395,9 +403,48 @@ func (s *Session) Write(b []byte) (n int, err error) {
 	return n, nil
 }
 
-// Close terminates the session.
+// Close terminates the session. Over a packet transport it first waits,
+// for a bounded time, until the peer has acknowledged the data written so
+// far: a closed session drops its unacknowledged segments, and the peer
+// closes as soon as it gets the close request, so data still in flight or
+// waiting for retransmission would be lost and the transfer cut short.
 func (s *Session) Close() error {
+	if s.transportProtocol == common.PacketTransport && !s.closeRequested.Load() {
+		s.waitForSendDrain()
+	}
 	return s.closeWithError(nil)
+}
+
+// closeWithoutDrain closes the session without waiting for the peer to
+// acknowledge sent data. Use it on the input path: that goroutine handles
+// the ACKs, so waiting there could only time out.
+func (s *Session) closeWithoutDrain() error {
+	return s.closeWithError(nil)
+}
+
+// waitForSendDrain waits until everything written has been acknowledged by
+// the peer. It gives up after closeDrainTimeout, when the peer has been
+// silent for closeDrainIdleTimeout, or when the session breaks.
+func (s *Session) waitForSendDrain() {
+	deadline := time.Now().Add(closeDrainTimeout)
+	for time.Now().Before(deadline) {
+		if s.sendQueue.Len() == 0 && s.sendBuf.Len() == 0 {
+			return
+		}
+		if time.Since(time.UnixMicro(s.lastRXTime.Load())) > closeDrainIdleTimeout {
+			return
+		}
+		select {
+		case <-s.closedChan:
+			return
+		case <-s.outputErr:
+			return
+		case <-s.inputErr:
+			return
+		case <-time.After(time.Millisecond):
+		}
+		s.wakePacketOutput()
+	}
 }
 
 func (s *Session) LocalAddr() net.Addr {
@@ -1209,7 +1256,7 @@ func (s *Session) inputData(seg *segment) error {
 					s.status = statusQuotaExhausted
 					log.Debugf("Closing %v because user %s used all the quota", s, userName)
 					s.oLock.Unlock()
-					s.Close()
+					s.closeWithoutDrain()
 					return nil
 				}
 			}
@@ -1310,12 +1357,12 @@ func (s *Session) inputClose(seg *segment) error {
 			log.Debugf("Remote requested to shut down %v", s)
 		}
 		s.oLock.Unlock()
-		s.Close()
+		s.closeWithoutDrain()
 	} else if seg.metadata.Protocol() == closeSessionResponse {
 		// Immediately shutdown event loop.
 		log.Debugf("Remote received the request from %v to shut down", s)
 		s.oLock.Unlock()
-		s.Close()
+		s.closeWithoutDrain()
 	}
 	return nil
 }
