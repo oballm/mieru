@@ -310,3 +310,28 @@ func TestUpdateUsersClosesRemovedTCPUnderlay(t *testing.T) {
 	}
 }
 
+// A removed user's UDP session must be closed on the client too, not only
+// stop carrying data. The server used to unregister the session before
+// closing it, so its close request could not be sent and the client kept the
+// session until its own idle timeout (over a minute).
+func TestUpdateUsersClosesRemovedUDPSession(t *testing.T) {
+	port := freePort(t, "udp")
+	alice, bob := testUser("alice", "pa"), testUser("bob", "pb")
+	s := startEchoServer(t, appctlpb.TransportProtocol_UDP, port, alice, bob)
+	aliceConn := mustWork(t, startClient(t, appctlpb.TransportProtocol_UDP, port, alice), "alice")
+	bobConn := mustWork(t, startClient(t, appctlpb.TransportProtocol_UDP, port, bob), "bob")
+
+	if err := s.UpdateUsers([]*appctlpb.User{bob}); err != nil {
+		t.Fatalf("UpdateUsers() failed: %v", err)
+	}
+	aliceConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err := aliceConn.Read(make([]byte, 64))
+	// mieru reports a read timeout as a plain TIMEOUT error, so require the
+	// end of the session itself.
+	if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("alice's session not closed 5s after removal (read: %v)", err)
+	}
+	if err := roundTrip(bobConn, "still here"); err != nil {
+		t.Fatalf("bob: established connection broke: %v", err)
+	}
+}

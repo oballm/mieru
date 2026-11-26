@@ -290,6 +290,10 @@ func (m *Mux) SetServerUsers(users map[string]*appctlpb.User) *Mux {
 	return m
 }
 
+// errUserRemoved closes the packet sessions of a user removed or changed by
+// UpdateServerUsers.
+var errUserRemoved = errors.New("user removed or changed")
+
 // UpdateServerUsers atomically replaces the server users of a running mux
 // and cuts off users that were removed or whose credentials changed.
 //
@@ -340,6 +344,14 @@ func (m *Mux) UpdateServerUsers(users map[string]*appctlpb.User) {
 		underlay.Close()
 	}
 	for _, s := range staleSessions {
+		// Tell the client first, while the session is still registered:
+		// RemoveSession unregisters it before closing it, and a packet
+		// underlay can only send for a registered session, so the close
+		// request would fail and the client would wait for its idle timeout.
+		// Close with an error so the request goes out at once instead of
+		// queuing behind, and waiting to deliver, data the user may no
+		// longer receive.
+		s.session.closeWithError(errUserRemoved)
 		s.underlay.RemoveSession(s.session)
 	}
 	if len(staleUnderlays)+len(staleSessions) > 0 {
