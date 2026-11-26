@@ -352,8 +352,26 @@ func (m *Mux) UpdateServerUsers(users map[string]*appctlpb.User) {
 		// queuing behind, and waiting to deliver, data the user may no
 		// longer receive.
 		s.session.closeWithError(errUserRemoved)
-		s.underlay.RemoveSession(s.session)
 	}
+	// The close request is a single packet that is not retransmitted, and it
+	// goes out while the client may still be flooded with this session's
+	// data: under load it can be dropped (seen in about 1 in 10 runs of a
+	// full-speed download). Send it twice more once the burst has stopped,
+	// then unregister. Sessions are handled in parallel so the 100 ms does
+	// not add up.
+	var wg sync.WaitGroup
+	for _, s := range staleSessions {
+		wg.Add(1)
+		go func(s packetSession) {
+			defer wg.Done()
+			for i := 0; i < 2; i++ {
+				time.Sleep(50 * time.Millisecond)
+				s.session.resendCloseRequest()
+			}
+			s.underlay.RemoveSession(s.session)
+		}(s)
+	}
+	wg.Wait()
 	if len(staleUnderlays)+len(staleSessions) > 0 {
 		log.Infof("Mux closed %d stream underlays and %d packet sessions of removed or changed users", len(staleUnderlays), len(staleSessions))
 	}

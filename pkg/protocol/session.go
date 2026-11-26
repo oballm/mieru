@@ -140,6 +140,8 @@ type Session struct {
 	outputHasErr   atomic.Bool   // output has error
 	outputErr      chan error    // this channel is closed when output has error
 
+	closeRequest atomic.Pointer[segment] // close request sent by closeWithError
+
 	sendQueue *segmentTree  // segments waiting to send
 	sendBuf   *segmentTree  // segments sent but not acknowledged
 	recvBuf   *segmentTree  // segments received but acknowledge is not sent
@@ -1393,6 +1395,22 @@ func (s *Session) output(seg *segment, remoteAddr net.Addr) error {
 	return nil
 }
 
+// resendCloseRequest sends the close request again. A packet close request
+// is sent once and not retransmitted, so a peer that dropped it keeps the
+// session until its idle timeout. The session must still be registered with
+// its underlay, which needs it to send.
+func (s *Session) resendCloseRequest() {
+	seg := s.closeRequest.Load()
+	if seg == nil || s.transportProtocol != common.PacketTransport {
+		return
+	}
+	s.oLock.Lock()
+	defer s.oLock.Unlock()
+	if err := s.output(seg, s.RemoteAddr()); err != nil {
+		log.Debugf("%v resend close request failed: %v", s, err)
+	}
+}
+
 func (s *Session) closeWithError(err error) error {
 	if !s.closeRequested.CompareAndSwap(false, true) {
 		// This function has been called before.
@@ -1423,6 +1441,7 @@ func (s *Session) closeWithError(err error) error {
 			transport: s.transportProtocol,
 		}
 		s.nextSend.Add(1)
+		s.closeRequest.Store(seg)
 
 		var gracefulCloseSuccess bool
 		if gracefulClose {
