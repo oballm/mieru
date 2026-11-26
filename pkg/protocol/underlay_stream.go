@@ -135,6 +135,11 @@ func (t *StreamUnderlay) Close() error {
 	// Unblock any pending I/O before closing sessions.
 	t.conn.SetDeadline(time.Now())
 	t.baseUnderlay.Close()
+	// Closing the sessions takes a while. A read that timed out on the
+	// deadline above before done was closed retries with a fresh 60-120s
+	// deadline and would hold the connection open until it expires. Wake it
+	// again now that done is closed.
+	t.conn.SetDeadline(time.Now())
 	return nil
 }
 
@@ -457,6 +462,13 @@ func (t *StreamUnderlay) readOneSegment() (*segment, error) {
 
 	common.SetReadTimeout(t.conn, readOneSegmentTimeout)
 	defer common.SetReadTimeout(t.conn, 0)
+	// Close may have set its deadline before the one above; don't start a
+	// read that nothing would wake.
+	select {
+	case <-t.done:
+		return nil, nil
+	default:
+	}
 
 	// Read encrypted metadata.
 	readLen := MetadataLength + cipher.DefaultOverhead

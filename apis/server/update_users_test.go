@@ -1,11 +1,15 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -240,3 +244,69 @@ func TestUpdateUsersRejectsInvalid(t *testing.T) {
 	// The old users still work after a rejected update.
 	mustWork(t, startClient(t, appctlpb.TransportProtocol_TCP, port, testUser("a", "b")), "a")
 }
+
+// establishedOnPort counts ESTABLISHED TCP sockets whose local port is port,
+// that is the server side of each underlay. ok is false where /proc/net/tcp
+// is not available.
+func establishedOnPort(port int) (n int, ok bool) {
+	suffix := fmt.Sprintf(":%04X", port)
+	for _, name := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		f, err := os.Open(name)
+		if err != nil {
+			continue
+		}
+		ok = true
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			fields := strings.Fields(sc.Text())
+			if len(fields) > 3 && strings.HasSuffix(fields[1], suffix) && fields[3] == "01" {
+				n++
+			}
+		}
+		f.Close()
+	}
+	return n, ok
+}
+
+func waitEstablished(port, want int, within time.Duration) (got int) {
+	deadline := time.Now().Add(within)
+	for {
+		got, _ = establishedOnPort(port)
+		if got == want || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// A removed user's TCP underlay must be closed on the server, not only stop
+// carrying data. Closing it used to race with the underlay's read loop: the
+// read woke on Close's deadline before the underlay was marked closed,
+// retried with a fresh 60-120 s deadline, and held the socket open until
+// that expired.
+func TestUpdateUsersClosesRemovedTCPUnderlay(t *testing.T) {
+	if _, ok := establishedOnPort(0); !ok {
+		t.Skip("needs /proc/net/tcp")
+	}
+	port := freePort(t, "tcp")
+	alice, bob := testUser("alice", "pa"), testUser("bob", "pb")
+	s := startEchoServer(t, appctlpb.TransportProtocol_TCP, port, alice, bob)
+	aliceConn := mustWork(t, startClient(t, appctlpb.TransportProtocol_TCP, port, alice), "alice")
+	bobConn := mustWork(t, startClient(t, appctlpb.TransportProtocol_TCP, port, bob), "bob")
+	if got := waitEstablished(port, 2, 3*time.Second); got != 2 {
+		t.Fatalf("server has %d established underlays, want 2", got)
+	}
+
+	if err := s.UpdateUsers([]*appctlpb.User{bob}); err != nil {
+		t.Fatalf("UpdateUsers() failed: %v", err)
+	}
+	// Closing the sessions takes about a second; allow a few.
+	if got := waitEstablished(port, 1, 5*time.Second); got != 1 {
+		t.Fatalf("server still has %d established underlays 5s after removing alice, want 1", got)
+	}
+	mustBeClosed(t, aliceConn, "alice")
+	if err := roundTrip(bobConn, "still here"); err != nil {
+		t.Fatalf("bob: established connection broke: %v", err)
+	}
+}
+
